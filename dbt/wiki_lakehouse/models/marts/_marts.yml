@@ -1,0 +1,105 @@
+version: 2
+
+models:
+  - name: dim_wiki
+    description: One row per wiki.
+    columns:
+      - name: wiki_key
+        description: Surrogate key (md5 of wiki).
+        data_tests: [unique, not_null]
+      - name: wiki
+        description: Database name, e.g. srwiki.
+        data_tests: [unique, not_null]
+
+  - name: dim_user
+    description: One row per user name. IP addresses are already hashed in silver.
+    columns:
+      - name: user_key
+        description: Surrogate key (md5 of user_name).
+        data_tests: [unique, not_null]
+      - name: user_type
+        description: Type at the user's most recent event.
+      - name: edit_count
+        description: Edits and new pages since the first loaded day.
+
+  - name: dim_date
+    description: Calendar for every day between the first and the last event.
+    columns:
+      - name: date_key
+        description: YYYYMMDD as an integer.
+        data_tests: [unique, not_null]
+      - name: day_of_week
+        description: ISO weekday, 1 = Monday.
+
+  - name: fct_changes
+    description: One row per event. Incremental, whole event_date partitions are replaced.
+    columns:
+      - name: event_id
+        description: Natural key of the event.
+        data_tests: [unique, not_null]
+      - name: wiki_key
+        description: Reference to dim_wiki.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_wiki')
+                field: wiki_key
+      - name: user_key
+        description: Reference to dim_user.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_user')
+                field: user_key
+      - name: change_type
+        description: edit, new, log or categorize.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [edit, new, log, categorize]
+
+  - name: agg_activity_hourly
+    description: Q6 - activity per wiki, day and UTC hour.
+    columns:
+      - name: changes
+        description: All change types together.
+        data_tests: [not_null]
+
+  - name: agg_bot_vs_human_daily
+    description: Q2 - share of changes by bots, registered humans and anonymous editors.
+    columns:
+      - name: bot_pct
+        description: 0-100. The sum of the three shares is checked in tests/.
+        data_tests: [not_null]
+
+  - name: agg_top_articles_daily
+    description: Q1 - the 50 most edited articles per wiki and day.
+    columns:
+      - name: rank
+        description: 1 = most edited.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: "{{ range(1, 51) | list }}"
+                quote: false
+
+  - name: agg_new_pages_daily
+    description: Q3 - new articles per wiki and day.
+    columns:
+      - name: new_pages
+        description: Pages created in namespace 0.
+        data_tests: [not_null]
+
+  - name: agg_edit_wars_daily
+    description: Q4 - articles with at least edit_war_min_reverts reverts in one day.
+    columns:
+      - name: reverts
+        description: Edits whose comment matches the revert heuristic.
+        data_tests: [not_null]
+
+  - name: agg_largest_edits_daily
+    description: Q5 - the 100 largest article edits per day, additions and removals.
+    columns:
+      - name: event_id
+        description: Reference to fct_changes.
+        data_tests: [unique, not_null]

@@ -1,0 +1,24 @@
+wiki_lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('WAREHOUSE_PATH', 'warehouse.duckdb') }}"
+      threads: 2
+      extensions: [httpfs]
+      settings:
+        memory_limit: 1500MB
+        temp_directory: /tmp/duckdb
+      secrets:
+        - type: s3
+          key_id: "{{ env_var('S3_ACCESS_KEY', '') }}"
+          secret: "{{ env_var('S3_SECRET_KEY', '') }}"
+          region: "{{ env_var('S3_REGION', 'us-east-1') }}"
+          endpoint: "{{ env_var('S3_ENDPOINT', '') | replace('http://', '') }}"
+          url_style: path
+          use_ssl: false
+    # No object storage: reads the Parquet sample in fixtures/.
+    ci:
+      type: duckdb
+      path: "{{ env_var('CI_WAREHOUSE_PATH', 'target/ci.duckdb') }}"
+      threads: 2

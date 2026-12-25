@@ -1,0 +1,275 @@
+name: wikipedia-lakehouse
+
+x-s3-env: &s3-env
+  S3_ENDPOINT: ${S3_ENDPOINT}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+  S3_SECRET_KEY: ${S3_SECRET_KEY}
+  S3_BUCKET: ${S3_BUCKET}
+  S3_REGION: ${S3_REGION}
+
+x-kafka-env: &kafka-env
+  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS}
+  KAFKA_TOPIC_RAW: ${KAFKA_TOPIC_RAW}
+  KAFKA_TOPIC_DLQ: ${KAFKA_TOPIC_DLQ}
+
+x-airflow: &airflow
+  build:
+    context: .
+    dockerfile: airflow/Dockerfile
+  image: wikipedia-lakehouse/airflow:local
+  profiles: [orch]
+  restart: unless-stopped
+  environment: &airflow-env
+    <<: *s3-env
+    ANON_HASH_SALT: ${ANON_HASH_SALT}
+    SPARK_BATCH_DRIVER_MEMORY: ${SPARK_BATCH_DRIVER_MEMORY}
+    WAREHOUSE_PATH: ${WAREHOUSE_PATH}
+    WAREHOUSE_SERVING_PATH: ${WAREHOUSE_SERVING_PATH}
+    DBT_LOOKBACK_DAYS: ${DBT_LOOKBACK_DAYS}
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
+    # Local-only UI without login; every port is bound to 127.0.0.1 (ADR-014).
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
+  volumes: &airflow-volumes
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./spark/jobs:/opt/jobs:ro
+    - ./dbt/wiki_lakehouse:/opt/dbt:ro
+    - ./scripts:/opt/scripts:ro
+    - airflow-logs:/opt/airflow/logs
+    - warehouse:/opt/warehouse
+  depends_on: &airflow-depends
+    postgres:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+  # ---------------------------------------------------------------- core
+  kafka:
+    image: apache/kafka:4.3.1
+    profiles: [core]
+    restart: unless-stopped
+    mem_limit: 1g
+    ports: ["127.0.0.1:9094:9094"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    volumes: ["kafka-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:4.3.1
+    profiles: [core]
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        topics="/opt/kafka/bin/kafka-topics.sh --bootstrap-server ${KAFKA_BOOTSTRAP_SERVERS} --create --if-not-exists --replication-factor 1"
+        $$topics --topic ${KAFKA_TOPIC_RAW} --partitions ${KAFKA_RAW_PARTITIONS} --config retention.ms=${KAFKA_RAW_RETENTION_MS}
+        $$topics --topic ${KAFKA_TOPIC_DLQ} --partitions 1 --config retention.ms=${KAFKA_DLQ_RETENTION_MS}
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    profiles: [core]
+    restart: unless-stopped
+    mem_limit: 1g
+    command: >-
+      server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0
+      -master.volumeSizeLimitMB=1024 -volume.max=0
+      -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+    ports: ["127.0.0.1:8333:8333", "127.0.0.1:9333:9333"]
+    configs:
+      - source: seaweedfs-s3
+        target: /etc/seaweedfs/s3.json
+    volumes: ["seaweedfs-data:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/cluster/status && nc -z 127.0.0.1 8333"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  s3-init:
+    image: amazon/aws-cli:2.44.8
+    profiles: [core]
+    depends_on:
+      seaweedfs: { condition: service_healthy }
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      AWS_DEFAULT_REGION: ${S3_REGION}
+      AWS_ENDPOINT_URL: ${S3_ENDPOINT}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - aws s3api head-bucket --bucket ${S3_BUCKET} 2>/dev/null || aws s3api create-bucket --bucket ${S3_BUCKET}
+
+  producer:
+    build:
+      context: .
+      dockerfile: producer/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    mem_limit: 256m
+    # The read timeout is 30 s, so give SIGTERM time to flush Kafka and save the position.
+    stop_grace_period: 45s
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    environment:
+      <<: *kafka-env
+      WIKI_USER_AGENT: ${WIKI_USER_AGENT}
+      WIKI_STREAM_URL: ${WIKI_STREAM_URL}
+      PRODUCER_STATE_PATH: ${PRODUCER_STATE_PATH}
+      PRODUCER_STATE_FLUSH_SECONDS: ${PRODUCER_STATE_FLUSH_SECONDS}
+      PRODUCER_STATE_FLUSH_EVENTS: ${PRODUCER_STATE_FLUSH_EVENTS}
+    volumes: ["producer-state:/state"]
+    healthcheck:
+      # Healthy = the resume position was saved within the last 3 minutes.
+      test: ["CMD-SHELL", "test -n \"$$(find ${PRODUCER_STATE_PATH} -mmin -3)\""]
+      interval: 60s
+      start_period: 60s
+
+  spark-stream:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    profiles: [core]
+    restart: unless-stopped
+    mem_limit: 2560m
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      s3-init: { condition: service_completed_successfully }
+    environment:
+      <<: [*s3-env, *kafka-env]
+      ANON_HASH_SALT: ${ANON_HASH_SALT}
+      SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY}
+      SPARK_STREAM_TRIGGER_SECONDS: ${SPARK_STREAM_TRIGGER_SECONDS}
+      SPARK_WATERMARK_MINUTES: ${SPARK_WATERMARK_MINUTES}
+      SPARK_MAX_OFFSETS_PER_TRIGGER: ${SPARK_MAX_OFFSETS_PER_TRIGGER}
+    volumes: ["./spark/jobs:/opt/jobs:ro"]
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f stream_recentchange.py > /dev/null"]
+      interval: 30s
+      start_period: 60s
+
+  # ---------------------------------------------------------------- orch
+  postgres:
+    image: postgres:17.6-bookworm
+    profiles: [orch]
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      retries: 10
+
+  airflow-init:
+    <<: *airflow
+    restart: "no"
+    command: ["bash", "-c", "airflow db migrate && airflow pools set lakehouse 1 'one heavy job at a time'"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  airflow-api:
+    <<: *airflow
+    command: ["airflow", "api-server"]
+    mem_limit: 1g
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: ["airflow", "dag-processor"]
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --local"]
+      interval: 60s
+      timeout: 30s
+      start_period: 60s
+
+  # Runs the tasks too (LocalExecutor), so Spark batch jobs and dbt live in this memory limit.
+  airflow-scheduler:
+    <<: *airflow
+    command: ["airflow", "scheduler"]
+    mem_limit: 2560m
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --local"]
+      interval: 60s
+      timeout: 30s
+      start_period: 60s
+
+  # ---------------------------------------------------------------- dash
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    profiles: [dash]
+    restart: unless-stopped
+    mem_limit: 512m
+    ports: ["127.0.0.1:8501:8501"]
+    environment:
+      WAREHOUSE_SERVING_PATH: ${WAREHOUSE_SERVING_PATH}
+    volumes: ["warehouse:/opt/warehouse:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      start_period: 20s
+
+  # ---------------------------------------------------------------- tools
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.5.1
+    profiles: [tools]
+    mem_limit: 512m
+    ports: ["127.0.0.1:8085:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: ${KAFKA_BOOTSTRAP_SERVERS}
+
+configs:
+  seaweedfs-s3:
+    content: |
+      {"identities": [{"name": "lakehouse",
+        "credentials": [{"accessKey": "${S3_ACCESS_KEY}", "secretKey": "${S3_SECRET_KEY}"}],
+        "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
+
+volumes:
+  kafka-data:
+  seaweedfs-data:
+  producer-state:
+  postgres-data:
+  airflow-logs:
+  warehouse:

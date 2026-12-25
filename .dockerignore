@@ -1,0 +1,8 @@
+.git
+.venv
+venv
+warehouse
+docs
+**/__pycache__
+**/target
+**/tests

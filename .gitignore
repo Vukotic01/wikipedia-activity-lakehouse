@@ -1,0 +1,30 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# data & state
+warehouse/*.duckdb
+warehouse/*.duckdb.wal
+producer_state/
+data/
+checkpoints/
+
+# dbt
+dbt/wiki_lakehouse/target/
+dbt/wiki_lakehouse/dbt_packages/
+dbt/wiki_lakehouse/logs/
+
+# airflow
+airflow/logs/
+
+.DS_Store
+.idea/
+.vscode/
+*.duckdb
+*.duckdb.wal
+.user.yml
+.venv-dbt/

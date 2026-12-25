@@ -1,0 +1,11 @@
+version: 2
+
+sources:
+  - name: silver
+    description: Cleaned events written by Spark (docs/DATA_CONTRACTS.md §3).
+    tables:
+      - name: recentchange
+        description: One row per edit, partitioned by event_date.
+        config:
+          meta:
+            external_location: "read_parquet('{{ \"fixtures\" if target.name == \"ci\" else var(\"silver_path\") }}/event_date=*/*.parquet', hive_partitioning = true)"

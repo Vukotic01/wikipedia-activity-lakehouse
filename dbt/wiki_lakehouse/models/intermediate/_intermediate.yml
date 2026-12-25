@@ -1,0 +1,20 @@
+version: 2
+
+models:
+  - name: int_edits_enriched
+    description: >
+      One row per event_id, with project, language and user type. Finished UTC days only.
+      Deduplicates because silver can still be the streaming preview, which may repeat a batch
+      after a Spark crash (ADR-013).
+    columns:
+      - name: project
+        description: wikipedia, wiktionary, wikidata, commons...
+        data_tests: [not_null]
+      - name: language_code
+        description: Language subdomain; null for projects without a language.
+      - name: user_type
+        description: bot, human (registered) or anonymous (IP or temporary account).
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [bot, human, anonymous]

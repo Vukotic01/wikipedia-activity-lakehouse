@@ -1,0 +1,31 @@
+name: wiki_lakehouse
+version: "1.0.0"
+config-version: 2
+profile: wiki_lakehouse
+
+model-paths: [models]
+macro-paths: [macros]
+test-paths: [tests]
+clean-targets: [target]
+
+flags:
+  send_anonymous_usage_stats: false
+
+vars:
+  silver_path: "s3://lakehouse/silver/recentchange"
+  lookback_days: 2
+  edit_war_min_reverts: 3
+  # Gold holds finished UTC days only. `make preview` sets this to see data on the first day.
+  include_today: false
+  # Set both by the backfill to rebuild exactly that range.
+  start_date: null
+  end_date: null
+
+models:
+  wiki_lakehouse:
+    staging:
+      +materialized: view
+    intermediate:
+      +materialized: view
+    marts:
+      +materialized: table

@@ -1,0 +1,19 @@
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["producer", "lib"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+pythonpath = ["producer", "spark/jobs", "dashboard"]
+testpaths = ["producer/tests", "spark/tests", "dashboard/tests"]
+markers = [
+    "unit: fast, no external services (default)",
+    "spark: needs a local SparkSession and Java 17",
+    "integration: needs the running compose stack",
+]

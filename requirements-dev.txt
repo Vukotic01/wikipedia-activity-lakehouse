@@ -1,0 +1,6 @@
+# Everything `make test` needs on the host. dbt lives in its own venv (see Makefile).
+-r producer/requirements.txt
+pyspark==3.5.10
+pytest==9.2.0
+ruff==0.17.8
+pre-commit==4.7.0
